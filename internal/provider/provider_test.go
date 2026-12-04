@@ -47,7 +47,7 @@ func testPublicKey(t *testing.T) string {
 	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob) + " tf-acc\n"
 }
 
-func config(name, key string, vcpu, disk int, rules string, withVPC bool) string {
+func config(name, key, plan, rules string, withVPC bool) string {
 	vpc := ""
 	if withVPC {
 		vpc = "vpc_id = exodus_vpc.test.id"
@@ -60,7 +60,7 @@ resource "exodus_ssh_key" "test" {
 
 resource "exodus_firewall" "test" {
   name  = %[1]q
-  rules = [%[5]s]
+  rules = [%[4]s]
 }
 
 resource "exodus_vpc" "test" {
@@ -72,14 +72,12 @@ resource "exodus_server" "test" {
   name         = %[1]q
   region       = "ams"
   image        = "ubuntu-24.04"
-  vcpu         = %[3]d
-  ram_gb       = 1
-  disk_gb      = %[4]d
+  plan         = %[3]q
   ssh_key_ids  = [exodus_ssh_key.test.id]
   firewall_ids = [exodus_firewall.test.id]
-  %[6]s
+  %[5]s
 }
-`, name, key, vcpu, disk, rules, vpc)
+`, name, key, plan, rules, vpc)
 }
 
 func TestAccLifecycle(t *testing.T) {
@@ -97,7 +95,7 @@ func TestAccLifecycle(t *testing.T) {
 		ProtoV6ProviderFactories: testAccProviders,
 		Steps: []resource.TestStep{
 			{
-				Config: config(name, key, 1, 20, rules1, true),
+				Config: config(name, key, "lc-1", rules1, true),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("exodus_server.test", "status", "running"),
 					resource.TestCheckResourceAttrSet("exodus_server.test", "public_ip"),
@@ -114,11 +112,11 @@ func TestAccLifecycle(t *testing.T) {
 			},
 			{
 				// Re-reading must not show differences from the API's canonical forms.
-				Config:   config(name, key, 1, 20, rules1, true),
+				Config:   config(name, key, "lc-1", rules1, true),
 				PlanOnly: true,
 			},
 			{
-				Config: config(name, key, 2, 30, rules2, false),
+				Config: config(name, key, "lc-3", rules2, false),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
 						plancheck.ExpectResourceAction("exodus_server.test", plancheck.ResourceActionUpdate),
@@ -127,7 +125,8 @@ func TestAccLifecycle(t *testing.T) {
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("exodus_server.test", "vcpu", "2"),
-					resource.TestCheckResourceAttr("exodus_server.test", "disk_gb", "30"),
+					resource.TestCheckResourceAttr("exodus_server.test", "plan", "lc-3"),
+					resource.TestCheckResourceAttr("exodus_server.test", "disk_gb", "35"),
 					resource.TestCheckResourceAttr("exodus_server.test", "status", "running"),
 					resource.TestCheckNoResourceAttr("exodus_server.test", "vpc_id"),
 					resource.TestCheckResourceAttr("exodus_firewall.test", "rules.#", "4"),
@@ -145,6 +144,20 @@ func TestAccLifecycle(t *testing.T) {
 				ImportStateVerify: true,
 				// imported rules come back in the API's canonical form
 				ImportStateVerifyIgnore: []string{"rules"},
+			},
+			{
+				// another tier can't be applied in place
+				Config: config(name, key, "tb-1", rules2, false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exodus_server.test", plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("exodus_server.test", "plan", "tb-1"),
+					resource.TestCheckResourceAttr("exodus_server.test", "vcpu", "2"),
+					resource.TestCheckResourceAttr("exodus_server.test", "ram_gb", "4"),
+				),
 			},
 		},
 	})

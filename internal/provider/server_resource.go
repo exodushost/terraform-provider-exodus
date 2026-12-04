@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -34,6 +35,7 @@ type serverModel struct {
 	Name         types.String `tfsdk:"name"`
 	Region       types.String `tfsdk:"region"`
 	Image        types.String `tfsdk:"image"`
+	Plan         types.String `tfsdk:"plan"`
 	VCPU         types.Int64  `tfsdk:"vcpu"`
 	RAMGB        types.Int64  `tfsdk:"ram_gb"`
 	DiskGB       types.Int64  `tfsdk:"disk_gb"`
@@ -56,8 +58,8 @@ func (r *serverResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	keep := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "A virtual server. It is billed by the hour while it exists; a stopped server is billed for its disk only. " +
-			"SSH is reachable at `public_ip:ssh_port`. Sizes and images: `GET https://exodus.host/api/v1/catalog`.",
+		MarkdownDescription: "A virtual server on a plan. Its plan price is billed by the hour while the server exists, running or not. " +
+			"SSH is reachable at `public_ip:ssh_port`. Plans and images: `exodus catalog` or `GET https://exodus.host/api/v1/catalog`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, PlanModifiers: keep},
 			"name": schema.StringAttribute{
@@ -75,17 +77,23 @@ func (r *serverResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 				PlanModifiers:       replace,
 			},
+			"plan": schema.StringAttribute{
+				MarkdownDescription: "Plan id, e.g. `lc-1`. Tiers: `lc-*` Low Cost (shared vCPU), `tb-*` Turbo (higher CPU priority, faster port), " +
+					"`tt-*` Titan (dedicated physical cores). Another plan of the same tier with at least the same disk is applied in place; " +
+					"if CPU or RAM change, the server is shut down for it and started again. Another tier or a smaller disk replaces the server.",
+				Required: true,
+			},
 			"vcpu": schema.Int64Attribute{
-				MarkdownDescription: "Virtual CPUs. Changing it stops the server for the resize and starts it again.",
-				Required:            true,
+				MarkdownDescription: "vCPUs (or dedicated cores on Titan plans), from the plan.",
+				Computed:            true,
 			},
 			"ram_gb": schema.Int64Attribute{
-				MarkdownDescription: "Memory in GB. Changing it stops the server for the resize and starts it again.",
-				Required:            true,
+				MarkdownDescription: "Memory in GB, from the plan.",
+				Computed:            true,
 			},
 			"disk_gb": schema.Int64Attribute{
-				MarkdownDescription: "Boot disk in GB. It can only grow, without a restart; the OS extends the partition on the next boot.",
-				Required:            true,
+				MarkdownDescription: "Boot disk in GB, from the plan.",
+				Computed:            true,
 			},
 			"ssh_key_ids": schema.SetAttribute{
 				MarkdownDescription: "`exodus_ssh_key` ids added to root's `authorized_keys` at creation. Changing them replaces the server.",
@@ -114,7 +122,7 @@ func (r *serverResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       keep,
 			},
 			"private_ip": schema.StringAttribute{
-				MarkdownDescription: "Address on the node's internal network (`eth0`).",
+				MarkdownDescription: "The server's own address on `eth0`: a public IPv4 for servers created on plans, an internal 10.x address for older ones.",
 				Computed:            true,
 				PlanModifiers:       keep,
 			},
@@ -147,23 +155,63 @@ func (r *serverResource) Configure(_ context.Context, req resource.ConfigureRequ
 }
 
 func (r *serverResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() || r.c == nil {
 		return
 	}
-	var plan, state serverModel
+	var plan serverModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() || plan.Plan.IsUnknown() {
 		return
 	}
-	if known(plan.DiskGB) && plan.DiskGB.ValueInt64() < state.DiskGB.ValueInt64() {
-		resp.Diagnostics.AddAttributeError(path.Root("disk_gb"), "The disk can only grow",
-			fmt.Sprintf("disk_gb is %d and can't go down to %d. To start over with a smaller disk, replace the server: terraform apply -replace=<address>.",
-				state.DiskGB.ValueInt64(), plan.DiskGB.ValueInt64()))
+	var state serverModel
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if plan.Plan.Equal(state.Plan) {
+			plan.VCPU, plan.RAMGB, plan.DiskGB = state.VCPU, state.RAMGB, state.DiskGB
+			resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+			return
+		}
 	}
-	if (known(plan.VCPU) && plan.VCPU != state.VCPU) || (known(plan.RAMGB) && plan.RAMGB != state.RAMGB) {
-		resp.Diagnostics.AddAttributeWarning(path.Root("vcpu"), "The server will restart",
-			"Changing vcpu or ram_gb shuts the server down for the resize and starts it again if it was running.")
+	plans, err := r.c.Plans(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot read the plans", err.Error())
+		return
+	}
+	var want *client.Plan
+	ids := make([]string, len(plans))
+	for i := range plans {
+		ids[i] = plans[i].ID
+		if plans[i].ID == plan.Plan.ValueString() {
+			want = &plans[i]
+		}
+	}
+	if want == nil {
+		resp.Diagnostics.AddAttributeError(path.Root("plan"), "Unknown plan",
+			fmt.Sprintf("%q is not a plan. Plans: %s.", plan.Plan.ValueString(), strings.Join(ids, ", ")))
+		return
+	}
+	plan.VCPU, plan.RAMGB, plan.DiskGB = types.Int64Value(want.VCPU), types.Int64Value(want.RAMGB), types.Int64Value(want.DiskGB)
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	if req.State.Raw.IsNull() {
+		return
+	}
+	var tier string
+	for _, p := range plans {
+		if p.ID == state.Plan.ValueString() {
+			tier = p.Tier
+		}
+	}
+	// Servers made before plans have none: the API decides.
+	if !state.Plan.IsNull() && (tier != want.Tier || want.DiskGB < state.DiskGB.ValueInt64()) {
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("plan"))
+		return
+	}
+	if want.Dedicated || want.VCPU != state.VCPU.ValueInt64() || want.RAMGB != state.RAMGB.ValueInt64() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("plan"), "The server will restart",
+			"This plan change shuts the server down and starts it again if it was running.")
 	}
 }
 
@@ -187,15 +235,16 @@ func fill(ctx context.Context, m *serverModel, s *client.Server, fromAPI bool, d
 	m.PublicIP = types.StringPointerValue(s.PublicIP)
 	m.SSHPort = types.Int64PointerValue(s.SSHPort)
 	m.VPCIP = types.StringPointerValue(s.VPCIP)
+	m.VCPU = types.Int64Value(s.VCPU)
+	m.RAMGB = types.Int64Value(s.RAMMB / 1024)
+	m.DiskGB = types.Int64Value(s.DiskGB)
 	if !fromAPI {
 		return
 	}
 	m.Name = types.StringValue(s.Name)
 	m.Region = types.StringValue(s.RegionID)
 	m.Image = types.StringValue(s.ImageID)
-	m.VCPU = types.Int64Value(s.VCPU)
-	m.RAMGB = types.Int64Value(s.RAMMB / 1024)
-	m.DiskGB = types.Int64Value(s.DiskGB)
+	m.Plan = types.StringPointerValue(s.PlanID)
 	m.VPCID = types.StringPointerValue(s.VPCID)
 	// No firewalls and none configured: keep null rather than an empty set.
 	if len(s.FirewallIDs) > 0 || !m.FirewallIDs.IsNull() {
@@ -215,9 +264,7 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 		Name:        plan.Name.ValueString(),
 		RegionID:    plan.Region.ValueString(),
 		ImageID:     plan.Image.ValueString(),
-		VCPU:        plan.VCPU.ValueInt64(),
-		RAMGB:       plan.RAMGB.ValueInt64(),
-		DiskGB:      plan.DiskGB.ValueInt64(),
+		PlanID:      plan.Plan.ValueString(),
 		SSHKeyIDs:   stringsOf(ctx, plan.SSHKeyIDs, &resp.Diagnostics),
 		FirewallIDs: stringsOf(ctx, plan.FirewallIDs, &resp.Diagnostics),
 		VPCID:       plan.VPCID.ValueStringPointer(),
@@ -299,8 +346,8 @@ func (r *serverResource) Update(ctx context.Context, req resource.UpdateRequest,
 		}
 	}
 
-	if !plan.VCPU.Equal(state.VCPU) || !plan.RAMGB.Equal(state.RAMGB) || !plan.DiskGB.Equal(state.DiskGB) {
-		if err := r.resize(ctx, id, plan.VCPU.ValueInt64(), plan.RAMGB.ValueInt64(), plan.DiskGB.ValueInt64()); err != nil {
+	if !plan.Plan.Equal(state.Plan) {
+		if err := r.resize(ctx, id, plan.Plan.ValueString()); err != nil {
 			fail("Cannot resize the server", err)
 			return
 		}
@@ -328,27 +375,30 @@ func (r *serverResource) vpcStep(ctx context.Context, id string, vpcID *string) 
 	return err
 }
 
-// resize changes the size; CPU/RAM need the server stopped, so a running
-// server is shut down first and started again afterwards.
-func (r *serverResource) resize(ctx context.Context, id string, vcpu, ramGB, diskGB int64) error {
+// resize moves the server to another plan. When the API needs it stopped
+// (CPU/RAM change, titan plans), a running server is shut down first and
+// started again afterwards.
+func (r *serverResource) resize(ctx context.Context, id, planID string) error {
 	s, err := waitServerIdle(ctx, r.c, id)
 	if err != nil {
 		return err
 	}
-	cpuRAM := s.VCPU != vcpu || s.RAMMB != ramGB*1024
-	if !cpuRAM && s.DiskGB == diskGB {
+	if s.PlanID != nil && *s.PlanID == planID {
 		return nil
 	}
-	restart := cpuRAM && s.Status == "running"
+	err = r.c.ResizeServer(ctx, id, planID)
+	var apiErr *client.APIError
+	restart := errors.As(err, &apiErr) && apiErr.Code == "must_stop" && s.Status == "running"
 	if restart {
 		if err := r.c.ServerAction(ctx, id, "shutdown"); err != nil {
-			return fmt.Errorf("shut down before resize: %w", err)
+			return fmt.Errorf("shut down before the plan change: %w", err)
 		}
 		if _, err := waitServerIdle(ctx, r.c, id); err != nil {
 			return err
 		}
+		err = r.c.ResizeServer(ctx, id, planID)
 	}
-	if err := r.c.ResizeServer(ctx, id, vcpu, ramGB, diskGB); err != nil {
+	if err != nil {
 		return err
 	}
 	if _, err := waitServerIdle(ctx, r.c, id); err != nil {
@@ -356,7 +406,7 @@ func (r *serverResource) resize(ctx context.Context, id string, vcpu, ramGB, dis
 	}
 	if restart {
 		if err := r.c.ServerAction(ctx, id, "start"); err != nil {
-			return fmt.Errorf("start after resize: %w", err)
+			return fmt.Errorf("start after the plan change: %w", err)
 		}
 	}
 	return nil

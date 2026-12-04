@@ -38,6 +38,27 @@ func (c *Client) DeleteSSHKey(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, c.project("/ssh-keys/"+id), nil, nil)
 }
 
+// ── Catalog ─────────────────────────────────────────────────────────────────
+
+// Plan is a server plan from the public catalog.
+type Plan struct {
+	ID     string `json:"id"`
+	Tier   string `json:"tier"`
+	VCPU   int64  `json:"vcpu"`
+	RAMGB  int64  `json:"ram_gb"`
+	DiskGB int64  `json:"disk_gb"`
+	// Dedicated plans need the server stopped for any change.
+	Dedicated bool `json:"dedicated"`
+}
+
+// Plans lists the server plans.
+func (c *Client) Plans(ctx context.Context) ([]Plan, error) {
+	var cat struct {
+		Plans []Plan `json:"plans"`
+	}
+	return cat.Plans, c.do(ctx, http.MethodGet, "/catalog", nil, &cat)
+}
+
 // ── Servers ─────────────────────────────────────────────────────────────────
 
 type Server struct {
@@ -49,6 +70,7 @@ type Server struct {
 	VCPU        int64    `json:"vcpu"`
 	RAMMB       int64    `json:"ram_mb"`
 	DiskGB      int64    `json:"disk_gb"`
+	PlanID      *string  `json:"plan_id"`
 	PrivateIP   string   `json:"private_ip"`
 	PublicIP    *string  `json:"public_ip"`
 	SSHPort     *int64   `json:"ssh_port"`
@@ -71,9 +93,7 @@ type CreateServerRequest struct {
 	Name        string   `json:"name"`
 	RegionID    string   `json:"region_id"`
 	ImageID     string   `json:"image_id"`
-	VCPU        int64    `json:"vcpu"`
-	RAMGB       int64    `json:"ram_gb"`
-	DiskGB      int64    `json:"disk_gb"`
+	PlanID      string   `json:"plan_id"`
 	SSHKeyIDs   []string `json:"ssh_key_ids"`
 	FirewallIDs []string `json:"firewall_ids"`
 	VPCID       *string  `json:"vpc_id"`
@@ -113,9 +133,11 @@ func (c *Client) ServerAction(ctx context.Context, id, action string) error {
 	return c.do(ctx, http.MethodPost, c.project("/servers/"+id+"/actions"), map[string]string{"action": action}, nil)
 }
 
-// ResizeServer changes CPU/RAM (server must be stopped) and/or grows the disk.
-func (c *Client) ResizeServer(ctx context.Context, id string, vcpu, ramGB, diskGB int64) error {
-	body := map[string]int64{"vcpu": vcpu, "ram_gb": ramGB, "disk_gb": diskGB}
+// ResizeServer moves the server to another plan of the same tier. A change
+// of CPU or RAM (or a titan plan) needs the server stopped: the API answers
+// 409 must_stop otherwise.
+func (c *Client) ResizeServer(ctx context.Context, id, planID string) error {
+	body := map[string]string{"plan_id": planID}
 	return c.do(ctx, http.MethodPost, c.project("/servers/"+id+"/resize"), body, nil)
 }
 

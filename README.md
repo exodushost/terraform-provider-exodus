@@ -20,9 +20,7 @@ resource "exodus_server" "web" {
   name        = "web"
   region      = "ams"
   image       = "ubuntu-24.04"
-  vcpu        = 2
-  ram_gb      = 4
-  disk_gb     = 50
+  plan        = "lc-4" # 2 vCPU, 4 GB RAM, 50 GB disk
   ssh_key_ids = [exodus_ssh_key.laptop.id]
 }
 
@@ -44,7 +42,7 @@ A token belongs to one project, so you don't need to set the project.
 
 ## Resources
 
-- `exodus_server`: changing `vcpu` or `ram_gb` restarts the server; `disk_gb` can only grow
+- `exodus_server`: set `plan` (plans: `exodus catalog`). Another plan of the same tier is applied in place (with a restart if CPU or RAM change); another tier or a smaller disk replaces the server
 - `exodus_ssh_key`
 - `exodus_firewall`
 - `exodus_vpc`

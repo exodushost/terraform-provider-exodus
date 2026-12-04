@@ -3,12 +3,12 @@
 page_title: "exodus_server Resource - exodus"
 subcategory: ""
 description: |-
-  A virtual server. It is billed by the hour while it exists; a stopped server is billed for its disk only. SSH is reachable at public_ip:ssh_port. Sizes and images: GET https://exodus.host/api/v1/catalog.
+  A virtual server on a plan. Its plan price is billed by the hour while the server exists, running or not. SSH is reachable at public_ip:ssh_port. Plans and images: exodus catalog or GET https://exodus.host/api/v1/catalog.
 ---
 
 # exodus_server (Resource)
 
-A virtual server. It is billed by the hour while it exists; a stopped server is billed for its disk only. SSH is reachable at `public_ip:ssh_port`. Sizes and images: `GET https://exodus.host/api/v1/catalog`.
+A virtual server on a plan. Its plan price is billed by the hour while the server exists, running or not. SSH is reachable at `public_ip:ssh_port`. Plans and images: `exodus catalog` or `GET https://exodus.host/api/v1/catalog`.
 
 ## Example Usage
 
@@ -17,9 +17,7 @@ resource "exodus_server" "web" {
   name    = "web"
   region  = "ams"
   image   = "ubuntu-24.04"
-  vcpu    = 2
-  ram_gb  = 4
-  disk_gb = 50
+  plan    = "lc-4" # Low Cost: 2 vCPU, 4 GB RAM, 50 GB disk
 
   ssh_key_ids  = [exodus_ssh_key.laptop.id]
   firewall_ids = [exodus_firewall.web.id]
@@ -36,12 +34,10 @@ output "ssh" {
 
 ### Required
 
-- `disk_gb` (Number) Boot disk in GB. It can only grow, without a restart; the OS extends the partition on the next boot.
 - `image` (String) Image id, e.g. `ubuntu-24.04`, `debian-12`. Changing it replaces the server.
 - `name` (String) Hostname: lowercase letters, digits and hyphens. Changing it replaces the server.
-- `ram_gb` (Number) Memory in GB. Changing it stops the server for the resize and starts it again.
+- `plan` (String) Plan id, e.g. `lc-1`. Tiers: `lc-*` Low Cost (shared vCPU), `tb-*` Turbo (higher CPU priority, faster port), `tt-*` Titan (dedicated physical cores). Another plan of the same tier with at least the same disk is applied in place; if CPU or RAM change, the server is shut down for it and started again. Another tier or a smaller disk replaces the server.
 - `region` (String) Region id, e.g. `ams`. Changing it replaces the server.
-- `vcpu` (Number) Virtual CPUs. Changing it stops the server for the resize and starts it again.
 
 ### Optional
 
@@ -51,12 +47,15 @@ output "ssh" {
 
 ### Read-Only
 
+- `disk_gb` (Number) Boot disk in GB, from the plan.
 - `id` (String) The ID of this resource.
-- `private_ip` (String) Address on the node's internal network (`eth0`).
+- `private_ip` (String) The server's own address on `eth0`: a public IPv4 for servers created on plans, an internal 10.x address for older ones.
 - `public_ip` (String) Public address of the node; SSH listens on it at `ssh_port`.
+- `ram_gb` (Number) Memory in GB, from the plan.
 - `root_password` (String, Sensitive) Root password generated at creation. Not available for imported servers; changes made later in the panel are not tracked.
 - `ssh_port` (Number) Port forwarded to the server's port 22: `ssh -p <ssh_port> root@<public_ip>`.
 - `status` (String) `running`, `stopped`, `error`, or an operation in progress.
+- `vcpu` (Number) vCPUs (or dedicated cores on Titan plans), from the plan.
 - `vpc_ip` (String) Address in the VPC, if the server is in one.
 
 ## Import
