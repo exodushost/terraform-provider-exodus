@@ -15,7 +15,7 @@ Manages servers, SSH keys, firewalls and VPC networks on [exodus.host](https://e
 terraform {
   required_providers {
     exodus = {
-      source = "exodushost/exodus"
+      source = "exodus.host/exodushost/exodus"
     }
   }
 }

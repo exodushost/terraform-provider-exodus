@@ -5,7 +5,7 @@ Manage [exodus.host](https://exodus.host) servers, SSH keys, firewalls and priva
 ```hcl
 terraform {
   required_providers {
-    exodus = { source = "exodushost/exodus" }
+    exodus = { source = "exodus.host/exodushost/exodus" }
   }
 }
 

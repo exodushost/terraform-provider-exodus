@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     exodus = {
-      source = "exodushost/exodus"
+      source = "exodus.host/exodushost/exodus"
     }
   }
 }
